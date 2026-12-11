@@ -1,0 +1,20 @@
+[project]
+name = "atm-monitoring"
+version = "0.1.0"
+description = "ATM monitoring server: typed ATMs over asyncio TCP with framed binary protocol"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+
+[project.scripts]
+atm-monitor = "atm_monitoring.server.__main__:main"
+atm-client = "atm_monitoring.client.__main__:main"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

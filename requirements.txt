@@ -1,0 +1,1 @@
+# Runtime: stdlib only (asyncio TCP). Pin nothing required for production.
