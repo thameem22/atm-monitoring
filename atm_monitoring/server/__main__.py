@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import logging
 import signal
+import threading
+import time
 
 from atm_monitoring.server.monitor import MonitorServer
 from atm_monitoring.types import DEFAULT_EJ_PORTS, DEFAULT_PORTS, AtmType, parse_atm_type
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="ATM monitoring server (multi-port TCP)")
+    p = argparse.ArgumentParser(
+        description="ATM monitoring server (sync multi-port TCP via socketserver)"
+    )
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument(
         "--port",
@@ -42,14 +45,24 @@ def _parse_port_overrides(items: list[str]) -> dict[AtmType, int]:
     return out
 
 
-async def _status_loop(server: MonitorServer, interval: float) -> None:
-    while True:
-        await asyncio.sleep(interval)
+def _status_loop(server: MonitorServer, interval: float, stop: threading.Event) -> None:
+    while not stop.wait(interval):
         snap = server.registry.snapshot_all()
-        print(json.dumps({"online": len(server.registry.list_online()), "atms": snap}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "ts": time.time(),
+                    "online": len(server.registry.list_online()),
+                    "atms": snap,
+                    "fraud_cases": len(server.registry.fraud_cases()),
+                },
+                indent=2,
+            )
+        )
 
 
-async def _run(args: argparse.Namespace) -> None:
+def main() -> None:
+    args = build_parser().parse_args()
     ports = dict(DEFAULT_PORTS)
     ports.update(_parse_port_overrides(args.port))
     ej_ports: dict[AtmType, int | None] = dict(DEFAULT_EJ_PORTS)
@@ -60,39 +73,34 @@ async def _run(args: argparse.Namespace) -> None:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+
     server = MonitorServer(host=args.host, ports=ports, ej_ports=ej_ports)
-    await server.start()
+    server.start()
     print(json.dumps({"endpoints": server.endpoints()}, indent=2))
 
-    stop = asyncio.Event()
+    stop = threading.Event()
 
-    def _signal(*_args: object) -> None:
+    def _on_signal(*_args: object) -> None:
         stop.set()
 
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, _signal)
-        except NotImplementedError:
-            # Windows
-            signal.signal(sig, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
 
-    tasks: list[asyncio.Task] = [asyncio.create_task(server.serve_forever())]
+    dump_thread: threading.Thread | None = None
     if args.dump_status_every > 0:
-        tasks.append(asyncio.create_task(_status_loop(server, args.dump_status_every)))
+        dump_thread = threading.Thread(
+            target=_status_loop,
+            args=(server, args.dump_status_every, stop),
+            daemon=True,
+            name="status-dumper",
+        )
+        dump_thread.start()
 
-    await stop.wait()
-    for t in tasks:
-        t.cancel()
-    await server.stop()
-
-
-def main() -> None:
-    args = build_parser().parse_args()
     try:
-        asyncio.run(_run(args))
-    except KeyboardInterrupt:
-        pass
+        while not stop.wait(0.5):
+            pass
+    finally:
+        server.stop()
 
 
 if __name__ == "__main__":

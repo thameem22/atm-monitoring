@@ -1,18 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "atm-monitoring"
 version = "0.1.0"
-description = "ATM monitoring server: typed ATMs over asyncio TCP with framed binary protocol"
+description = "Sync TCP ATM monitoring server + standalone atm_client (socketserver/threading)"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
 
 [project.scripts]
 atm-monitor = "atm_monitoring.server.__main__:main"
-atm-client = "atm_monitoring.client.__main__:main"
+atm-client = "atm_client.__main__:main"
+atm-client-multi = "atm_client.runner.multi:main"
+
+[tool.setuptools.packages.find]
+include = ["atm_monitoring*", "atm_client*"]
 
 [tool.pytest.ini_options]
-asyncio_mode = "auto"
-asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [tool.ruff]

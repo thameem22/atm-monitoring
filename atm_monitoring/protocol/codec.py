@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import struct
 
+from atm_monitoring.protocol.constants import MAX_CHUNK_BYTES
 from atm_monitoring.protocol.messages import (
+    AdminAck,
+    AdminNak,
+    AdminReq,
     Alert,
     AlertAck,
     DispenseAck,
@@ -13,8 +17,16 @@ from atm_monitoring.protocol.messages import (
     EjChunk,
     EjCommit,
     EjNak,
+    FraudAck,
+    FraudNak,
+    FraudReport,
     Heartbeat,
     HeartbeatAck,
+    LogAck,
+    LogBegin,
+    LogChunk,
+    LogCommit,
+    LogNak,
     Login,
     LoginAck,
     LoginNak,
@@ -62,6 +74,11 @@ def _unpack_notes(buf: bytes, offset: int) -> tuple[tuple[int, ...], int]:
     return tuple(notes), offset
 
 
+def _pack_sha(hex_digest: str) -> bytes:
+    raw = bytes.fromhex(hex_digest) if len(hex_digest) == 64 else b"\x00" * 32
+    return (raw + b"\x00" * 32)[:32]
+
+
 def encode_body(msg: Message) -> bytes:
     if isinstance(msg, Login):
         return (
@@ -74,9 +91,9 @@ def encode_body(msg: Message) -> bytes:
     if isinstance(msg, LoginNak):
         return struct.pack("!H", msg.reason_code) + _pack_str(msg.reason, 120)
     if isinstance(msg, Heartbeat):
-        return struct.pack("!I", msg.seq)
+        return struct.pack("!III", msg.seq, msg.uptime_sec, msg.cpu_load_pct)
     if isinstance(msg, HeartbeatAck):
-        return struct.pack("!I", msg.seq)
+        return struct.pack("!IQ", msg.seq, msg.server_time)
     if isinstance(msg, Logout):
         return struct.pack("!H", msg.reason_code)
     if isinstance(msg, DispenseReq):
@@ -109,17 +126,15 @@ def encode_body(msg: Message) -> bytes:
             + _pack_str(msg.reason, 120)
         )
     if isinstance(msg, EjBegin):
-        sha = bytes.fromhex(msg.content_sha256) if len(msg.content_sha256) == 64 else b"\x00" * 32
-        if len(sha) != 32:
-            sha = (sha + b"\x00" * 32)[:32]
         return (
             _pack_str(msg.upload_id)
+            + _pack_str(msg.filename, 96)
             + struct.pack("!II", msg.total_chunks, msg.total_bytes)
-            + sha
+            + _pack_sha(msg.content_sha256)
         )
     if isinstance(msg, EjChunk):
         data = msg.data
-        if len(data) > 60_000:
+        if len(data) > MAX_CHUNK_BYTES:
             raise ValueError("EJ chunk too large")
         return _pack_str(msg.upload_id) + struct.pack("!IH", msg.chunk_index, len(data)) + data
     if isinstance(msg, EjCommit):
@@ -133,13 +148,22 @@ def encode_body(msg: Message) -> bytes:
             + _pack_str(msg.reason, 120)
         )
     if isinstance(msg, StatusReq):
-        return struct.pack("!I", msg.seq)
+        return struct.pack("!IB", msg.seq, msg.detail_level & 0xFF)
     if isinstance(msg, StatusRsp):
+        flags = (1 if msg.online else 0) | ((1 if msg.locked else 0) << 1)
         return (
             _pack_str(msg.atm_id)
-            + bytes([msg.atm_type & 0xFF, 1 if msg.online else 0])
+            + bytes([msg.atm_type & 0xFF, flags, msg.mode & 0xFF])
             + _pack_notes(msg.cassette)
-            + struct.pack("!I", msg.seq)
+            + struct.pack(
+                "!IIIIII",
+                msg.seq,
+                msg.alert_count,
+                msg.fraud_count,
+                msg.ej_uploads,
+                msg.log_uploads,
+                0,
+            )
         )
     if isinstance(msg, Alert):
         return (
@@ -149,6 +173,67 @@ def encode_body(msg: Message) -> bytes:
         )
     if isinstance(msg, AlertAck):
         return struct.pack("!I", msg.seq)
+    if isinstance(msg, LogBegin):
+        return (
+            _pack_str(msg.upload_id)
+            + _pack_str(msg.log_name, 96)
+            + struct.pack("!IIB", msg.total_chunks, msg.total_bytes, msg.severity & 0xFF)
+            + _pack_sha(msg.content_sha256)
+        )
+    if isinstance(msg, LogChunk):
+        data = msg.data
+        if len(data) > MAX_CHUNK_BYTES:
+            raise ValueError("log chunk too large")
+        return _pack_str(msg.upload_id) + struct.pack("!IH", msg.chunk_index, len(data)) + data
+    if isinstance(msg, LogCommit):
+        return _pack_str(msg.upload_id)
+    if isinstance(msg, LogAck):
+        return _pack_str(msg.upload_id) + _pack_str(msg.status, 16)
+    if isinstance(msg, LogNak):
+        return (
+            _pack_str(msg.upload_id)
+            + struct.pack("!H", msg.reason_code)
+            + _pack_str(msg.reason, 120)
+        )
+    if isinstance(msg, AdminReq):
+        return (
+            _pack_str(msg.req_id)
+            + struct.pack("!HI", msg.opcode, msg.seq)
+            + _pack_str(msg.payload, 200)
+        )
+    if isinstance(msg, AdminAck):
+        return (
+            _pack_str(msg.req_id)
+            + struct.pack("!HI", msg.opcode, msg.seq)
+            + _pack_str(msg.result, 64)
+        )
+    if isinstance(msg, AdminNak):
+        return (
+            _pack_str(msg.req_id)
+            + struct.pack("!HIH", msg.opcode, msg.seq, msg.reason_code)
+            + _pack_str(msg.reason, 120)
+        )
+    if isinstance(msg, FraudReport):
+        return (
+            _pack_str(msg.report_id)
+            + struct.pack("!HBI", msg.category, msg.severity & 0xFF, msg.seq)
+            + _pack_str(msg.detail, 200)
+            + _pack_str(msg.related_pan_last4, 4)
+            + _pack_str(msg.evidence_ref, 64)
+        )
+    if isinstance(msg, FraudAck):
+        return (
+            _pack_str(msg.report_id)
+            + struct.pack("!I", msg.seq)
+            + _pack_str(msg.case_id, 32)
+            + _pack_str(msg.action, 32)
+        )
+    if isinstance(msg, FraudNak):
+        return (
+            _pack_str(msg.report_id)
+            + struct.pack("!IH", msg.seq, msg.reason_code)
+            + _pack_str(msg.reason, 120)
+        )
     raise TypeError(f"Unsupported message: {type(msg)!r}")
 
 
@@ -168,11 +253,11 @@ def decode_body(msg_type: MsgType, body: bytes) -> Message:
         reason, _ = _unpack_str(body, 2)
         return LoginNak(reason_code=code, reason=reason)
     if msg_type == MsgType.HEARTBEAT:
-        (seq,) = struct.unpack_from("!I", body, 0)
-        return Heartbeat(seq=seq)
+        seq, uptime, cpu = struct.unpack_from("!III", body, 0)
+        return Heartbeat(seq=seq, uptime_sec=uptime, cpu_load_pct=cpu)
     if msg_type == MsgType.HEARTBEAT_ACK:
-        (seq,) = struct.unpack_from("!I", body, 0)
-        return HeartbeatAck(seq=seq)
+        seq, server_time = struct.unpack_from("!IQ", body, 0)
+        return HeartbeatAck(seq=seq, server_time=server_time)
     if msg_type == MsgType.LOGOUT:
         (code,) = struct.unpack_from("!H", body, 0)
         return Logout(reason_code=code)
@@ -209,6 +294,7 @@ def decode_body(msg_type: MsgType, body: bytes) -> Message:
         return WithdrawNak(req_id=req_id, seq=seq, reason_code=code, reason=reason)
     if msg_type == MsgType.EJ_BEGIN:
         upload_id, o = _unpack_str(body, 0)
+        filename, o = _unpack_str(body, o)
         total_chunks, total_bytes = struct.unpack_from("!II", body, o)
         sha = body[o + 8 : o + 40].hex()
         return EjBegin(
@@ -216,13 +302,13 @@ def decode_body(msg_type: MsgType, body: bytes) -> Message:
             total_chunks=total_chunks,
             total_bytes=total_bytes,
             content_sha256=sha,
+            filename=filename,
         )
     if msg_type == MsgType.EJ_CHUNK:
         upload_id, o = _unpack_str(body, 0)
         chunk_index, data_len = struct.unpack_from("!IH", body, o)
         start = o + 6
-        data = body[start : start + data_len]
-        return EjChunk(upload_id=upload_id, chunk_index=chunk_index, data=data)
+        return EjChunk(upload_id=upload_id, chunk_index=chunk_index, data=body[start : start + data_len])
     if msg_type == MsgType.EJ_COMMIT:
         upload_id, _ = _unpack_str(body, 0)
         return EjCommit(upload_id=upload_id)
@@ -236,16 +322,27 @@ def decode_body(msg_type: MsgType, body: bytes) -> Message:
         reason, _ = _unpack_str(body, o + 2)
         return EjNak(upload_id=upload_id, reason_code=code, reason=reason)
     if msg_type == MsgType.STATUS_REQ:
-        (seq,) = struct.unpack_from("!I", body, 0)
-        return StatusReq(seq=seq)
+        seq, detail = struct.unpack_from("!IB", body, 0)
+        return StatusReq(seq=seq, detail_level=detail)
     if msg_type == MsgType.STATUS_RSP:
         atm_id, o = _unpack_str(body, 0)
         atm_type = body[o]
-        online = bool(body[o + 1])
-        cassette, o2 = _unpack_notes(body, o + 2)
-        (seq,) = struct.unpack_from("!I", body, o2)
+        flags = body[o + 1]
+        mode = body[o + 2]
+        cassette, o2 = _unpack_notes(body, o + 3)
+        seq, alerts, frauds, ejs, logs, _pad = struct.unpack_from("!IIIIII", body, o2)
         return StatusRsp(
-            atm_id=atm_id, atm_type=atm_type, cassette=cassette, online=online, seq=seq
+            atm_id=atm_id,
+            atm_type=atm_type,
+            cassette=cassette,
+            online=bool(flags & 1),
+            locked=bool(flags & 2),
+            mode=mode,
+            seq=seq,
+            alert_count=alerts,
+            fraud_count=frauds,
+            ej_uploads=ejs,
+            log_uploads=logs,
         )
     if msg_type == MsgType.ALERT:
         atm_id, o = _unpack_str(body, 0)
@@ -255,6 +352,79 @@ def decode_body(msg_type: MsgType, body: bytes) -> Message:
     if msg_type == MsgType.ALERT_ACK:
         (seq,) = struct.unpack_from("!I", body, 0)
         return AlertAck(seq=seq)
+    if msg_type == MsgType.LOG_BEGIN:
+        upload_id, o = _unpack_str(body, 0)
+        log_name, o = _unpack_str(body, o)
+        total_chunks, total_bytes, severity = struct.unpack_from("!IIB", body, o)
+        sha = body[o + 9 : o + 41].hex()
+        return LogBegin(
+            upload_id=upload_id,
+            log_name=log_name,
+            total_chunks=total_chunks,
+            total_bytes=total_bytes,
+            content_sha256=sha,
+            severity=severity,
+        )
+    if msg_type == MsgType.LOG_CHUNK:
+        upload_id, o = _unpack_str(body, 0)
+        chunk_index, data_len = struct.unpack_from("!IH", body, o)
+        start = o + 6
+        return LogChunk(
+            upload_id=upload_id, chunk_index=chunk_index, data=body[start : start + data_len]
+        )
+    if msg_type == MsgType.LOG_COMMIT:
+        upload_id, _ = _unpack_str(body, 0)
+        return LogCommit(upload_id=upload_id)
+    if msg_type == MsgType.LOG_ACK:
+        upload_id, o = _unpack_str(body, 0)
+        status, _ = _unpack_str(body, o)
+        return LogAck(upload_id=upload_id, status=status)
+    if msg_type == MsgType.LOG_NAK:
+        upload_id, o = _unpack_str(body, 0)
+        (code,) = struct.unpack_from("!H", body, o)
+        reason, _ = _unpack_str(body, o + 2)
+        return LogNak(upload_id=upload_id, reason_code=code, reason=reason)
+    if msg_type == MsgType.ADMIN_REQ:
+        req_id, o = _unpack_str(body, 0)
+        opcode, seq = struct.unpack_from("!HI", body, o)
+        payload, _ = _unpack_str(body, o + 6)
+        return AdminReq(req_id=req_id, opcode=opcode, seq=seq, payload=payload)
+    if msg_type == MsgType.ADMIN_ACK:
+        req_id, o = _unpack_str(body, 0)
+        opcode, seq = struct.unpack_from("!HI", body, o)
+        result, _ = _unpack_str(body, o + 6)
+        return AdminAck(req_id=req_id, opcode=opcode, seq=seq, result=result)
+    if msg_type == MsgType.ADMIN_NAK:
+        req_id, o = _unpack_str(body, 0)
+        opcode, seq, code = struct.unpack_from("!HIH", body, o)
+        reason, _ = _unpack_str(body, o + 8)
+        return AdminNak(req_id=req_id, opcode=opcode, seq=seq, reason_code=code, reason=reason)
+    if msg_type == MsgType.FRAUD_REPORT:
+        report_id, o = _unpack_str(body, 0)
+        category, severity, seq = struct.unpack_from("!HBI", body, o)
+        detail, o2 = _unpack_str(body, o + 7)
+        pan, o3 = _unpack_str(body, o2)
+        evidence, _ = _unpack_str(body, o3)
+        return FraudReport(
+            report_id=report_id,
+            category=category,
+            severity=severity,
+            detail=detail,
+            seq=seq,
+            related_pan_last4=pan,
+            evidence_ref=evidence,
+        )
+    if msg_type == MsgType.FRAUD_ACK:
+        report_id, o = _unpack_str(body, 0)
+        (seq,) = struct.unpack_from("!I", body, o)
+        case_id, o2 = _unpack_str(body, o + 4)
+        action, _ = _unpack_str(body, o2)
+        return FraudAck(report_id=report_id, seq=seq, case_id=case_id, action=action)
+    if msg_type == MsgType.FRAUD_NAK:
+        report_id, o = _unpack_str(body, 0)
+        seq, code = struct.unpack_from("!IH", body, o)
+        reason, _ = _unpack_str(body, o + 6)
+        return FraudNak(report_id=report_id, seq=seq, reason_code=code, reason=reason)
     raise ValueError(f"Unknown message type: {msg_type}")
 
 
@@ -272,7 +442,7 @@ def decode_message(frame_without_length: bytes) -> Message:
 
 
 class FrameCodec:
-    """Incremental TCP stream framer."""
+    """Byte-buffer framer for tests / stream adapters (still sync-oriented)."""
 
     def __init__(self) -> None:
         self._buf = bytearray()

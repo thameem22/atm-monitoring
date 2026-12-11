@@ -23,3 +23,29 @@ def test_register_and_snapshot() -> None:
     assert snap["alert_count"] == 1
     reg.unregister("A1")
     assert reg.list_online() == []
+
+
+def test_fraud_lock_recommended() -> None:
+    reg = MonitorRegistry()
+    reg.register(
+        atm_id="A2",
+        atm_type=AtmType.DESKTOP,
+        session_id="s2",
+        cassette=(100, 100, 100, 100),
+        resume_seq=0,
+        peer="127.0.0.1:2",
+    )
+    entry = reg.record_fraud(
+        "A2",
+        report_id="r1",
+        category=6,  # tamper
+        severity=4,
+        detail="door",
+        pan_last4="",
+        evidence_ref="",
+        seq=1,
+    )
+    assert entry["action"] == "lock_recommended"
+    rec = reg.get("A2")
+    assert rec is not None
+    assert rec.locked

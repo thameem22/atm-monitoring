@@ -1,68 +1,61 @@
 # atm-monitoring
 
-Asyncio TCP **ATM monitoring server** with typed ATMs and matching clients.
+**Synchronous** multi-port TCP ATM monitoring server plus a **separate** `atm_client` package.
 
-Each ATM type uses a **different TCP port** (and optional EJ side channel). ATMs dial in, register, heartbeat, report cash ops / alerts, and (where supported) upload electronic journal chunks. The server tracks online state, cassette levels, and events in memory.
+Transport is blocking `socket` I/O on `socketserver.ThreadingTCPServer` (one thread per connection). Clients use the same framed binary protocol over sync TCP. Converting this stack to asyncio later is intentionally a library/architecture change — not a mechanical `async def` rename.
 
-## ATM types
+## Layout
 
-| Type | Primary port | EJ port | Notes |
-|------|--------------|---------|-------|
-| `dispenser` | 9101 | — | Cash-out only; no card withdraw |
-| `withdrawal_dispenser` | 9102 | 9202 | Withdraw auth + dispense + EJ |
-| `desktop` | 9103 | 9203 | Teller/desktop; alerts + EJ |
+```
+atm_monitoring/          # server + shared protocol/net/state
+  net/                   # FramedSocket (blocking)
+  protocol/              # messages + codec
+  server/                # socketserver monitor + handlers
+  state/                 # thread-safe registry
+atm_client/              # SEPARATE client package (run many processes)
+  ops/                   # heartbeat, status, ej, logs, admin, fraud, cash
+  local/                 # journal / log buffer / fraud heuristics
+  runner/                # multi-client thread/process launcher
+```
 
-## Protocol
+## ATM types / ports
 
-Length-prefixed binary frames: `[u32 length][u8 type][body…]`.
+| Type | Primary | EJ |
+|------|---------|-----|
+| `dispenser` | 9101 | — |
+| `withdrawal_dispenser` | 9102 | 9202 |
+| `desktop` | 9103 | 9203 |
 
-Messages include login/heartbeat/logout, dispense, withdraw, status, alert, and chunked EJ upload.
+## Client capabilities
+
+- Heartbeat (with optional background thread)
+- Status reporting + alerts
+- EJ file upload (side channel)
+- Diagnostic log file upload
+- Admin ops (lock/unlock, reload cassette, mode, clear alerts, soft reboot)
+- Fraud reporting (categories + severity → case / lock recommendation)
+- Cash dispense / withdraw (type-gated)
 
 ## Quick start
 
 ```bash
-python -m venv .venv
-# Windows: .venv\Scripts\activate
-pip install -e ".[ ]"  # or: pip install -r requirements-dev.txt && pip install -e .
-pip install -r requirements-dev.txt
 pip install -e .
-```
+pip install -r requirements-dev.txt
 
-Start the monitor:
+# server
+python -m atm_monitoring.server -v
 
-```bash
-python -m atm_monitoring.server --verbose
-# or: atm-monitor -v
-```
+# one client
+python -m atm_client --atm-id DSP-01 --type dispenser --scenario default
 
-Connect a client:
-
-```bash
-python -m atm_monitoring.client --atm-id DSP-01 --type dispenser --action demo
-python -m atm_monitoring.client --atm-id WD-01 --type withdrawal_dispenser --action demo
-python -m atm_monitoring.client --atm-id DT-01 --type desktop --action demo
-```
-
-One-shot in-process demo:
-
-```bash
-python examples/run_demo.py
+# many clients (separate package / processes)
+python -m atm_client.runner --count 6 --type mixed --mode thread --scenario default
 ```
 
 ## Tests
 
 ```bash
 pytest -q
-```
-
-## Layout
-
-```
-atm_monitoring/
-  protocol/     # framed codec + messages
-  server/       # multi-port MonitorServer + sessions
-  client/       # AtmClient TCP simulator
-  state/        # in-memory monitor registry
 ```
 
 ## License

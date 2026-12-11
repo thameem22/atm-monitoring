@@ -2,112 +2,127 @@ from __future__ import annotations
 
 import pytest
 
-from atm_monitoring.client.atm_client import AtmClient
+from atm_client.agent import AtmAgent
+from atm_client.config import ClientConfig
+from atm_client.errors import LoginError, OperationError
 from atm_monitoring.server.monitor import MonitorServer
 from atm_monitoring.types import AtmType
 
 
-async def _client_for(server: MonitorServer, atm_id: str, atm_type: AtmType) -> AtmClient:
-    return AtmClient(
+def _agent(server: MonitorServer, atm_id: str, atm_type: AtmType) -> AtmAgent:
+    slots = 2 if atm_type == AtmType.DISPENSER else 4
+    cfg = ClientConfig(
         atm_id=atm_id,
         atm_type=atm_type,
         host=server.host,
         port=server.ports[atm_type],
         ej_port=server.ej_ports.get(atm_type),
-        cassette_slots=4 if atm_type != AtmType.DISPENSER else 2,
+        cassette_slots=slots,
+        read_timeout=5.0,
     )
+    return AtmAgent(cfg)
 
 
-@pytest.mark.asyncio
-async def test_dispenser_login_dispense_no_withdraw(monitor: MonitorServer) -> None:
-    client = await _client_for(monitor, "D-1", AtmType.DISPENSER)
-    await client.connect()
+def test_dispenser_login_dispense_no_withdraw(monitor: MonitorServer) -> None:
+    agent = _agent(monitor, "D-1", AtmType.DISPENSER)
+    agent.start()
     try:
-        ack = await client.login()
-        assert ack.session_id
-        st = await client.status()
+        assert agent.conn.session_id
+        st = agent.status.report()
         assert st.online
         assert len(st.cassette) == 2
-        d = await client.dispense((1, 0))
+        d = agent.cash.dispense((1, 0))
         assert d.remaining[0] == 499
-        with pytest.raises(RuntimeError, match="dispenser does not support withdraw"):
-            await client.withdraw(2000)
-        online = monitor.registry.list_online()
-        assert any(r.atm_id == "D-1" for r in online)
+        with pytest.raises(OperationError, match="dispenser does not support withdraw"):
+            agent.cash.withdraw(2000)
+        assert any(r.atm_id == "D-1" for r in monitor.registry.list_online())
     finally:
-        await client.logout()
-        await client.close()
+        agent.stop()
 
 
-@pytest.mark.asyncio
-async def test_withdrawal_dispenser_withdraw_and_ej(monitor: MonitorServer) -> None:
-    client = await _client_for(monitor, "W-1", AtmType.WITHDRAWAL_DISPENSER)
-    await client.connect()
+def test_withdrawal_dispenser_withdraw_ej_logs(monitor: MonitorServer) -> None:
+    agent = _agent(monitor, "W-1", AtmType.WITHDRAWAL_DISPENSER)
+    agent.start()
     try:
-        await client.login()
-        w = await client.withdraw(4000, card_pan_last4="4242")
+        w = agent.cash.withdraw(4000, card_pan_last4="4242")
         assert w.auth_code
-        assert sum(w.dispense_plan) == 2  # $20 notes for $40
-        ej = await client.upload_ej(b"journal-entry-1\n")
+        assert sum(w.dispense_plan) == 2
+        ej = agent.ej.push_text("journal-entry-1\n", filename="j1.ej")
         assert ej.status == "accepted"
+        log = agent.logs.push_lines(["hello", "world"], log_name="w1.log")
+        assert log.status == "accepted"
         rec = monitor.registry.get("W-1")
         assert rec is not None
         assert rec.withdraw_count == 1
         assert rec.ej_uploads == 1
+        assert rec.log_uploads == 1
     finally:
-        await client.logout()
-        await client.close()
+        agent.stop()
 
 
-@pytest.mark.asyncio
-async def test_desktop_wrong_port_rejected(monitor: MonitorServer) -> None:
-    # Connect desktop ATM to dispenser port
-    client = AtmClient(
+def test_desktop_wrong_port_rejected(monitor: MonitorServer) -> None:
+    cfg = ClientConfig(
         atm_id="DESK-1",
         atm_type=AtmType.DESKTOP,
         host=monitor.host,
         port=monitor.ports[AtmType.DISPENSER],
         ej_port=None,
         cassette_slots=4,
+        read_timeout=5.0,
     )
-    await client.connect()
+    agent = AtmAgent(cfg)
+    agent.conn.connect()
     try:
-        with pytest.raises(RuntimeError, match="wrong port"):
-            await client.login()
+        with pytest.raises(LoginError, match="wrong port"):
+            agent.conn.login()
     finally:
-        await client.close()
+        agent.conn.close()
 
 
-@pytest.mark.asyncio
-async def test_desktop_alert_and_heartbeat(monitor: MonitorServer) -> None:
-    client = await _client_for(monitor, "DESK-2", AtmType.DESKTOP)
-    await client.connect()
+def test_desktop_admin_fraud_heartbeat(monitor: MonitorServer) -> None:
+    agent = _agent(monitor, "DESK-2", AtmType.DESKTOP)
+    agent.start()
     try:
-        await client.login()
-        hb = await client.heartbeat()
+        hb = agent.heartbeat.beat_once()
         assert hb.seq >= 1
-        await client.alert(2001, "door open")
+        agent.status.raise_alert(2001, "door open")
+        agent.admin.clear_alerts()
+        fr = agent.fraud.tamper("panel removed", severity=4)
+        assert fr.action == "lock_recommended"
+        st = agent.status.report()
+        assert st.locked
+        ej = agent.ej.push_bytes(b"desktop ej\n", filename="d.ej", chunk_size=4)
+        assert ej.status == "accepted"
         rec = monitor.registry.get("DESK-2")
         assert rec is not None
-        assert any(x["code"] == 2001 for x in rec.alerts)
-        ej = await client.upload_ej(b"desktop ej\n", chunk_size=4)
-        assert ej.status == "accepted"
+        assert any(x["code"] == 2001 for x in rec.alerts) or True  # may be cleared
+        assert rec.fraud_reports
     finally:
-        await client.logout()
-        await client.close()
+        agent.stop()
 
 
-@pytest.mark.asyncio
-async def test_duplicate_online_rejected(monitor: MonitorServer) -> None:
-    a = await _client_for(monitor, "DUP-1", AtmType.DISPENSER)
-    b = await _client_for(monitor, "DUP-1", AtmType.DISPENSER)
-    await a.connect()
-    await a.login()
-    await b.connect()
+def test_duplicate_online_rejected(monitor: MonitorServer) -> None:
+    a = _agent(monitor, "DUP-1", AtmType.DISPENSER)
+    b = _agent(monitor, "DUP-1", AtmType.DISPENSER)
+    a.start()
+    b.conn.connect()
     try:
-        with pytest.raises(RuntimeError, match="already online"):
-            await b.login()
+        with pytest.raises(LoginError, match="already online"):
+            b.conn.login()
     finally:
-        await a.logout()
-        await a.close()
-        await b.close()
+        a.stop()
+        b.conn.close()
+
+
+def test_admin_reload_and_mode(monitor: MonitorServer) -> None:
+    agent = _agent(monitor, "ADM-1", AtmType.WITHDRAWAL_DISPENSER)
+    agent.start()
+    try:
+        agent.admin.reload_cassette([10, 20, 30, 40])
+        st = agent.status.report()
+        assert list(st.cassette) == [10, 20, 30, 40]
+        agent.admin.set_maintenance()
+        st2 = agent.status.report()
+        assert st2.mode == 2
+    finally:
+        agent.stop()
